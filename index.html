@@ -1,0 +1,529 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UWC FAST SCAN QUEUE TEST</title>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <script src="https://unpkg.com/html5-qrcode"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin:0; padding:12px; background:#0f172a;
+      color:white; font-family:Arial,sans-serif;
+    }
+    .container {
+      max-width:600px; margin:12px auto; background:#1e293b;
+      padding:18px; border-radius:16px;
+    }
+    h1 { text-align:center; font-size:23px; }
+    .subtitle { text-align:center; color:#94a3b8; }
+    button {
+      width:100%; padding:15px; margin:7px 0;
+      border:0; border-radius:9px; color:white;
+      font-size:16px; font-weight:bold; cursor:pointer;
+    }
+    button:disabled { opacity:.5; }
+    .packing { background:#16a34a; }
+    .dispatch { background:#2563eb; }
+    .stop { background:#dc2626; }
+    .reset { background:#475569; }
+    .login { background:#0891b2; }
+    input {
+      width:100%; padding:13px; border-radius:8px;
+      border:1px solid #475569; font-size:16px; margin:8px 0;
+    }
+    #reader {
+      width:100%; max-width:440px; min-height:280px;
+      margin:14px auto; overflow:hidden;
+      border-radius:10px; background:white;
+    }
+    #reader video { width:100%!important; object-fit:cover; }
+    #result {
+      margin-top:15px; padding:15px; background:#334155;
+      border-radius:10px; text-align:center;
+      white-space:pre-wrap; line-height:1.6;
+      overflow-wrap:anywhere;
+    }
+    .label { display:block; margin-top:15px; font-weight:bold; }
+    .hidden { display:none; }
+    .footer { text-align:center; color:#94a3b8; margin-top:18px; }
+    .stats {
+      display:grid; grid-template-columns:repeat(3,1fr);
+      gap:7px; margin:12px 0;
+    }
+    .stat {
+      background:#0f172a; padding:10px 4px;
+      border-radius:8px; text-align:center;
+    }
+    .stat strong { display:block; font-size:22px; }
+    .stat small { color:#94a3b8; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <h1>UWC PACKING & DISPATCH</h1>
+  <div class="subtitle">FAST SCAN QUEUE — TEST VERSION</div>
+
+  <div id="loginPanel">
+    <h3>Google Account Login</h3>
+    <p id="googleStatus">Pehle Google account se sign in karein.</p>
+    <div id="googleButton"></div>
+    <label class="label">Enter 6-Digit Scanner PIN</label>
+    <input id="pinInput" type="password" inputmode="numeric"
+      maxlength="6" placeholder="Enter Scanner PIN" disabled>
+    <button class="login" id="loginButton"
+      onclick="loginOperator()" disabled>LOGIN</button>
+  </div>
+
+  <div id="scannerPanel" class="hidden">
+    <button class="packing" onclick="startScan('PACKING')">PACKING SCAN</button>
+    <button class="dispatch" onclick="startScan('DISPATCH')">DISPATCH SCAN</button>
+    <button class="packing" onclick="startScan('RECEIVE')">CIVOM RECEIVE SCAN</button>
+    <button class="dispatch" onclick="startScan('OPEN')">BOX OPENING SCAN</button>
+
+    <div id="reader"></div>
+
+    <div id="vehiclePanel">
+      <label class="label">Dispatch Vehicle Number</label>
+      <input id="vehicleNo" placeholder="Enter Vehicle Number">
+    </div>
+
+    <div class="stats">
+      <div class="stat"><strong id="savedCount">0</strong><small>SAVED</small></div>
+      <div class="stat"><strong id="waitingCount">0</strong><small>WAITING</small></div>
+      <div class="stat"><strong id="failedCount">0</strong><small>FAILED</small></div>
+    </div>
+
+    <button class="stop" onclick="stopScan()">STOP CAMERA</button>
+    <button class="reset" onclick="resetScanner()">RESET AFTER QUEUE COMPLETE</button>
+    <button class="reset" onclick="logoutOperator()">LOGOUT</button>
+  </div>
+
+  <div id="result">Connecting to UWC ERP...</div>
+  <div class="footer">UWC FAST SCAN QUEUE — TEST ONLY</div>
+</div>
+
+<iframe name="erpPostFrame" id="erpPostFrame" style="display:none"></iframe>
+
+<script>
+  const ERP_URL = 'https://script.google.com/macros/s/AKfycbxYAWxepPk5fkHWp0565Od5i1kPKDL1BeJWeKS-ZyUefoZbppViAsvIsQU-Mq8qb-iikQ/exec';
+  const TOKEN_KEY = 'UWC_SCANNER_SESSION';
+  const GOOGLE_CLIENT_ID = '331779015736-p8a7n17clh4rg088s4qidvvgbsuok7jq.apps.googleusercontent.com';
+
+  let googleIdToken = '';
+  let scanner = null;
+  let scanMode = '';
+  let processing = false;
+  let requestNumber = 0;
+  let sessionToken = '';
+
+  const pendingRequests = {};
+  const scanQueue = [];
+  const queuedIds = new Set();
+  const completedIds = new Set();
+  const failedItems = [];
+
+  let queueWorkerRunning = false;
+  let savedCount = 0;
+  let failedCount = 0;
+
+  const resultBox = document.getElementById('result');
+  const loginPanel = document.getElementById('loginPanel');
+  const scannerPanel = document.getElementById('scannerPanel');
+  const loginButton = document.getElementById('loginButton');
+
+  function showLogin(message) {
+    sessionToken = '';
+    try { localStorage.removeItem(TOKEN_KEY); } catch(e) {}
+    loginPanel.classList.remove('hidden');
+    scannerPanel.classList.add('hidden');
+    googleIdToken = '';
+    document.getElementById('pinInput').disabled = true;
+    loginButton.disabled = true;
+    document.getElementById('googleStatus').textContent =
+      'Pehle Google account se sign in karein.';
+    resultBox.textContent = message || 'Operator login required.';
+  }
+
+  function showScanner() {
+    loginPanel.classList.add('hidden');
+    scannerPanel.classList.remove('hidden');
+    resultBox.textContent = 'ERP CONNECTED — Ready to scan.';
+  }
+
+  window.addEventListener('message', function(event) {
+    let host = '';
+    try { host = new URL(event.origin).hostname; } catch(e) {}
+    if (host !== 'script.google.com' &&
+        !host.endsWith('.googleusercontent.com')) return;
+
+    const data = event.data || {};
+    const callback = pendingRequests[data.requestId];
+    if (!callback) return;
+
+    delete pendingRequests[data.requestId];
+    callback(data.response);
+  });
+
+  function sendRequest(fields, callback) {
+    const requestId = 'UWC-' + Date.now() + '-' + (++requestNumber);
+    fields.requestId = requestId;
+
+    let timeout;
+    pendingRequests[requestId] = function(response) {
+      clearTimeout(timeout);
+      callback(response);
+    };
+
+    timeout = setTimeout(function() {
+      if (!pendingRequests[requestId]) return;
+      delete pendingRequests[requestId];
+      callback({
+        success:false,
+        message:'ERP response timeout. Internet check karein. Status verify before retry.'
+      });
+    }, 30000);
+
+    const form = document.createElement('form');
+    form.method = 'POST';
+    form.action = ERP_URL;
+    form.target = 'erpPostFrame';
+    form.style.display = 'none';
+
+    Object.keys(fields).forEach(function(key) {
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = key;
+      input.value = String(fields[key] == null ? '' : fields[key]);
+      form.appendChild(input);
+    });
+
+    document.body.appendChild(form);
+    form.submit();
+    form.remove();
+  }
+
+  function handleGoogleCredential(response) {
+    googleIdToken = response && response.credential ?
+      response.credential : '';
+
+    if (!googleIdToken) {
+      document.getElementById('googleStatus').textContent =
+        'Google Sign-In failed. Dobara try karein.';
+      return;
+    }
+
+    document.getElementById('googleStatus').textContent =
+      'Google sign-in ho gaya. Ab Scanner PIN enter karein.';
+    document.getElementById('pinInput').disabled = false;
+    loginButton.disabled = false;
+    document.getElementById('pinInput').focus();
+  }
+
+  function initializeGoogleLogin() {
+    if (!window.google || !google.accounts || !google.accounts.id) {
+      setTimeout(initializeGoogleLogin, 400);
+      return;
+    }
+
+    google.accounts.id.initialize({
+      client_id: GOOGLE_CLIENT_ID,
+      callback: handleGoogleCredential,
+      auto_select: false,
+      cancel_on_tap_outside: true
+    });
+
+    google.accounts.id.renderButton(
+      document.getElementById('googleButton'),
+      {theme:'outline', size:'large', text:'signin_with',
+       shape:'rectangular', width:280}
+    );
+  }
+
+  function loginOperator() {
+    if (loginButton.disabled) return;
+
+    const pin = document.getElementById('pinInput').value.trim();
+
+    if (!googleIdToken) {
+      resultBox.textContent = 'Pehle Google Sign-In karein.';
+      return;
+    }
+    if (!/^\d{6}$/.test(pin)) {
+      resultBox.textContent = 'Valid 6-digit PIN enter karein.';
+      return;
+    }
+
+    loginButton.disabled = true;
+    resultBox.textContent = 'Verifying account and PIN...';
+
+    sendRequest({action:'login', pin:pin, idToken:googleIdToken},
+      function(response) {
+        document.getElementById('pinInput').value = '';
+
+        if (response && response.success && response.token) {
+          sessionToken = response.token;
+          try {
+            localStorage.setItem(TOKEN_KEY, sessionToken);
+          } catch(e) {
+            showLogin('Browser storage unavailable.');
+            return;
+          }
+          document.getElementById('googleStatus').textContent =
+            'Signed in: ' + (response.email || '');
+          showScanner();
+        } else {
+          loginButton.disabled = false;
+          resultBox.textContent =
+            (response && response.message) || 'Login failed.';
+        }
+      }
+    );
+  }
+
+  function restoreLogin() {
+    try { sessionToken = localStorage.getItem(TOKEN_KEY) || ''; }
+    catch(e) { sessionToken = ''; }
+
+    if (!sessionToken) {
+      showLogin('Enter PIN for first-time login.');
+      return;
+    }
+    showScanner();
+  }
+
+  function updateQueueDisplay(message) {
+    document.getElementById('savedCount').textContent = savedCount;
+    document.getElementById('waitingCount').textContent =
+      scanQueue.length + (queueWorkerRunning ? 1 : 0);
+    document.getElementById('failedCount').textContent = failedCount;
+
+    resultBox.textContent =
+      'FAST SCAN QUEUE\n' +
+      'Saved: ' + savedCount +
+      ' | Waiting: ' + scanQueue.length +
+      ' | Failed: ' + failedCount +
+      (message ? '\n\n' + message : '') +
+      '\n\nCamera ready — next box scan karein.';
+  }
+
+  function addToQueue(boxId, soNo, mode) {
+    const key = mode + '|' + soNo + '|' + boxId;
+
+    if (queuedIds.has(key) || completedIds.has(key)) {
+      updateQueueDisplay('Duplicate QR ignored: ' + boxId);
+      return;
+    }
+
+    queuedIds.add(key);
+
+    scanQueue.push({
+      key:key,
+      boxId:boxId,
+      soNo:soNo,
+      mode:mode,
+      vehicleNo:document.getElementById('vehicleNo').value.trim()
+    });
+
+    updateQueueDisplay('QR added: ' + boxId);
+    processQueue();
+  }
+
+  function processQueue() {
+    if (queueWorkerRunning || !scanQueue.length) return;
+
+    if (!sessionToken) {
+      updateQueueDisplay('Login required. Queue paused.');
+      return;
+    }
+
+    queueWorkerRunning = true;
+    const item = scanQueue.shift();
+    updateQueueDisplay('Saving in ERP: ' + item.boxId);
+
+    sendRequest({
+      action:'scan',
+      token:sessionToken,
+      boxId:item.boxId,
+      soNo:item.soNo,
+      scanType:item.mode,
+      vehicleNo:item.vehicleNo
+    }, function(response) {
+
+      queueWorkerRunning = false;
+      queuedIds.delete(item.key);
+
+      if (response && response.success) {
+        completedIds.add(item.key);
+        savedCount++;
+        updateQueueDisplay('ERP SAVED ✓ ' + item.boxId +
+          ' — ' + (response.status || 'SUCCESS'));
+      } else {
+        failedCount++;
+        failedItems.push(item);
+        updateQueueDisplay('SAVE FAILED ✕ ' + item.boxId +
+          '\n' + ((response && response.message) || 'Unknown error') +
+          '\nERP mein status check kiye bina retry na karein.');
+
+        if (response &&
+            String(response.message || '').toLowerCase().includes('session')) {
+          showLogin('Session expired. Queue paused; login again.');
+          return;
+        }
+      }
+
+      if (scanQueue.length) {
+        setTimeout(processQueue, 0);
+      }
+    });
+  }
+
+  async function startScan(mode) {
+    if (!sessionToken) {
+      showLogin('Please login before scanning.');
+      return;
+    }
+
+    if (scanner && scanner.isScanning && scanMode === mode) {
+      resultBox.textContent = 'FAST QUEUE READY — next QR scan karein.';
+      return;
+    }
+
+    if (!window.isSecureContext || !navigator.mediaDevices) {
+      resultBox.textContent = 'Camera requires secure HTTPS browser.';
+      return;
+    }
+
+    if (typeof Html5Qrcode === 'undefined') {
+      resultBox.textContent = 'Scanner library load nahi hui.';
+      return;
+    }
+
+    await stopScan();
+
+    scanMode = mode;
+    document.getElementById('vehiclePanel').style.display =
+      mode === 'DISPATCH' ? 'block' : 'none';
+
+    processing = false;
+
+    scanner = new Html5Qrcode('reader', {
+      verbose:false,
+      formatsToSupport:[Html5QrcodeSupportedFormats.QR_CODE]
+    });
+
+    resultBox.textContent = mode + ' CAMERA STARTING...';
+
+    try {
+      await scanner.start(
+        {facingMode:'environment'},
+        {fps:10, disableFlip:false},
+
+        function(decodedText) {
+          if (processing) return;
+          processing = true;
+
+          let boxId = '';
+          let soNo = '';
+
+          try {
+            const url = new URL(decodedText);
+            boxId = url.searchParams.get('box') ||
+              url.searchParams.get('boxId') || '';
+            soNo = url.searchParams.get('so') ||
+              url.searchParams.get('soNo') ||
+              url.searchParams.get('so_no') || '';
+          } catch(error) {
+            try {
+              const payload = JSON.parse(decodedText);
+              boxId = payload.boxId || payload.box || '';
+              soNo = payload.soNo || payload.so || payload.so_no || '';
+            } catch(jsonError) {
+              if (/^BOX-[A-Z0-9-]+$/i.test(decodedText.trim())) {
+                boxId = decodedText.trim();
+              }
+            }
+          }
+
+          boxId = String(boxId).trim();
+          soNo = String(soNo).trim();
+
+          if (!/^BOX-[A-Z0-9-]+$/i.test(boxId)) {
+            resultBox.textContent = 'INVALID QR: Box ID missing ya invalid hai.';
+            processing = false;
+            return;
+          }
+
+          const currentMode = scanMode;
+
+          resultBox.textContent =
+            'QR SCANNED ✓\nAdded to save queue\nBox: ' + boxId;
+
+          addToQueue(boxId, soNo, currentMode);
+
+          // Allow next QR immediately; camera is not stopped.
+          setTimeout(function() { processing = false; }, 700);
+        }
+      );
+
+      resultBox.textContent =
+        mode + ' FAST QUEUE READY — boxes continuously scan karein.';
+
+    } catch(error) {
+      processing = false;
+      resultBox.textContent =
+        'CAMERA ERROR: ' + (error.message || String(error));
+    }
+  }
+
+  async function stopScan() {
+    if (!scanner) return;
+
+    const oldScanner = scanner;
+    scanner = null;
+
+    try {
+      if (oldScanner.isScanning) await oldScanner.stop();
+      oldScanner.clear();
+    } catch(error) {
+      console.log(error);
+    }
+  }
+
+  async function resetScanner() {
+    if (queueWorkerRunning || scanQueue.length) {
+      updateQueueDisplay('Queue pending hai. Save complete hone dein.');
+      return;
+    }
+
+    await stopScan();
+    processing = false;
+    scanMode = '';
+
+    savedCount = 0;
+    failedCount = 0;
+    completedIds.clear();
+    queuedIds.clear();
+    failedItems.length = 0;
+
+    updateQueueDisplay('New batch ready. Scan mode select karein.');
+  }
+
+  async function logoutOperator() {
+    if (queueWorkerRunning || scanQueue.length) {
+      updateQueueDisplay('Queue complete hone ke baad logout karein.');
+      return;
+    }
+
+    await stopScan();
+    processing = false;
+    showLogin('Logged out. Enter PIN to login again.');
+  }
+
+  initializeGoogleLogin();
+  restoreLogin();
+</script>
+</body>
+</html>
