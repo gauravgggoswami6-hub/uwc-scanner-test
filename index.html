@@ -50,7 +50,7 @@
     .hidden { display:none; }
     .footer { text-align:center; color:#94a3b8; margin-top:18px; }
     .stats {
-      display:grid; grid-template-columns:repeat(3,1fr);
+      display:grid; grid-template-columns:repeat(5,1fr);
       gap:7px; margin:12px 0;
     }
     .stat {
@@ -91,10 +91,15 @@
     </div>
 
     <div class="stats">
+      <div class="stat"><strong id="totalCount">0</strong><small>TOTAL SCANNED</small></div>
       <div class="stat"><strong id="savedCount">0</strong><small>SAVED</small></div>
       <div class="stat"><strong id="waitingCount">0</strong><small>WAITING</small></div>
+      <div class="stat"><strong id="verifyCount">0</strong><small>VERIFY</small></div>
       <div class="stat"><strong id="failedCount">0</strong><small>FAILED</small></div>
     </div>
+    <div id="sessionInfo" class="subtitle">No active scan session</div>
+    <button class="reset" onclick="checkAllVerify()">CHECK ERP STATUS (VERIFY / FAILED)</button>
+    <div id="itemList" style="margin-top:10px;white-space:pre-wrap;overflow-wrap:anywhere"></div>
 
     <button class="stop" onclick="stopScan()">STOP CAMERA</button>
     <button class="reset" onclick="resetScanner()">RESET AFTER QUEUE COMPLETE</button>
@@ -118,14 +123,16 @@
   let processing = false;
   let requestNumber = 0;
   let sessionToken = '';
-
   const pendingRequests = {};
-  const scanQueue = [];
-  const queuedIds = new Set();
-  const completedIds = new Set();
-  const failedItems = [];
-
+  const STORAGE_KEY = 'UWC_TEST_SCANNER_QUEUE_V2';
+  let scanQueue = [];
+  let verifyItems = [];
+  let failedItems = [];
+  let savedItems = [];
+  let activeItem = null;
   let queueWorkerRunning = false;
+  let activeSoNo = '';
+  let activeMode = '';
   let savedCount = 0;
   let failedCount = 0;
 
@@ -182,9 +189,10 @@
       delete pendingRequests[requestId];
       callback({
         success:false,
-        message:'ERP response timeout. Internet check karein. Status verify before retry.'
+        timeout:true,
+        message:'ERP response timeout. Internet check karein. ERP status verify karein.'
       });
-    }, 30000);
+    }, 60000);
 
     const form = document.createElement('form');
     form.method = 'POST';
@@ -294,93 +302,148 @@
     showScanner();
   }
 
-  function updateQueueDisplay(message) {
-    document.getElementById('savedCount').textContent = savedCount;
-    document.getElementById('waitingCount').textContent =
-      scanQueue.length + (queueWorkerRunning ? 1 : 0);
-    document.getElementById('failedCount').textContent = failedCount;
+  function persistState() {
+    const data = {scanQueue, verifyItems, failedItems, savedItems, activeItem,
+      activeSoNo, activeMode, scanMode, savedCount, failedCount};
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); }
+    catch(e) { resultBox.textContent = 'WARNING: Browser storage full/unavailable. Keep this page open.'; }
+  }
 
-    resultBox.textContent =
-      'FAST SCAN QUEUE\n' +
-      'Saved: ' + savedCount +
-      ' | Waiting: ' + scanQueue.length +
-      ' | Failed: ' + failedCount +
-      (message ? '\n\n' + message : '') +
+  function restoreState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const d = JSON.parse(raw);
+      scanQueue = Array.isArray(d.scanQueue) ? d.scanQueue : [];
+      verifyItems = Array.isArray(d.verifyItems) ? d.verifyItems : [];
+      failedItems = Array.isArray(d.failedItems) ? d.failedItems : [];
+      savedItems = Array.isArray(d.savedItems) ? d.savedItems : [];
+      activeItem = d.activeItem || null;
+      activeSoNo = d.activeSoNo || '';
+      activeMode = d.activeMode || '';
+      scanMode = d.scanMode || activeMode || '';
+      savedCount = Number(d.savedCount) || savedItems.length;
+      failedCount = failedItems.length;
+      // A request interrupted by reload may already have committed in ERP.
+      if (activeItem) {
+        if (!verifyItems.some(x => x.key === activeItem.key)) verifyItems.push(activeItem);
+        activeItem = null;
+      }
+      persistState();
+    } catch(e) { resultBox.textContent = 'Saved scanner session could not be read.'; }
+  }
+
+  function allKeys() {
+    return new Set([].concat(scanQueue, verifyItems, failedItems, savedItems, activeItem ? [activeItem] : [])
+      .map(x => x && x.key).filter(Boolean));
+  }
+
+  function updateQueueDisplay(message) {
+    document.getElementById('totalCount').textContent = allKeys().size;
+    document.getElementById('savedCount').textContent = savedItems.length;
+    document.getElementById('waitingCount').textContent = scanQueue.length + (activeItem ? 1 : 0);
+    document.getElementById('verifyCount').textContent = verifyItems.length;
+    document.getElementById('failedCount').textContent = failedItems.length;
+    document.getElementById('sessionInfo').textContent = activeSoNo
+      ? ('Active SO: ' + activeSoNo + ' | Mode: ' + activeMode) : 'No active scan session';
+    const lines = [];
+    if (verifyItems.length) lines.push('VERIFY: ' + verifyItems.map(x => x.boxId).join(', '));
+    if (failedItems.length) lines.push('FAILED: ' + failedItems.map(x => x.boxId).join(', '));
+    if (scanQueue.length) lines.push('WAITING: ' + scanQueue.map(x => x.boxId).join(', '));
+    document.getElementById('itemList').textContent = lines.join('\n');
+    resultBox.textContent = 'FAST SCAN QUEUE\nSaved: ' + savedItems.length +
+      ' | Waiting: ' + scanQueue.length + ' | Verify: ' + verifyItems.length +
+      ' | Failed: ' + failedItems.length + (message ? '\n\n' + message : '') +
       '\n\nCamera ready — next box scan karein.';
+    persistState();
   }
 
   function addToQueue(boxId, soNo, mode) {
     const key = mode + '|' + soNo + '|' + boxId;
-
-    if (queuedIds.has(key) || completedIds.has(key)) {
-      updateQueueDisplay('Duplicate QR ignored: ' + boxId);
-      return;
+    if (!soNo) { updateQueueDisplay('QR mein SO No nahi mila. Is box ko queue mein nahi dala.'); return; }
+    if (activeSoNo && (activeSoNo !== soNo || activeMode !== mode)) {
+      updateQueueDisplay('Pehle current SO / mode ke unresolved items complete karein.'); return;
     }
-
-    queuedIds.add(key);
-
-    scanQueue.push({
-      key:key,
-      boxId:boxId,
-      soNo:soNo,
-      mode:mode,
-      vehicleNo:document.getElementById('vehicleNo').value.trim()
-    });
-
+    if (!activeSoNo) { activeSoNo = soNo; activeMode = mode; }
+    if (allKeys().has(key)) { updateQueueDisplay('Duplicate QR ignored: ' + boxId); return; }
+    const item = {key, boxId, soNo, mode,
+      vehicleNo:document.getElementById('vehicleNo').value.trim()};
+    scanQueue.push(item);
     updateQueueDisplay('QR added: ' + boxId);
     processQueue();
   }
 
   function processQueue() {
-    if (queueWorkerRunning || !scanQueue.length) return;
-
-    if (!sessionToken) {
-      updateQueueDisplay('Login required. Queue paused.');
-      return;
-    }
-
+    if (queueWorkerRunning || !scanQueue.length || verifyItems.length) return;
+    if (!sessionToken) { updateQueueDisplay('Login required. Queue paused.'); return; }
     queueWorkerRunning = true;
-    const item = scanQueue.shift();
+    activeItem = scanQueue.shift();
+    const item = activeItem;
+    persistState();
     updateQueueDisplay('Saving in ERP: ' + item.boxId);
-
-    sendRequest({
-      action:'scan',
-      token:sessionToken,
-      boxId:item.boxId,
-      soNo:item.soNo,
-      scanType:item.mode,
-      vehicleNo:item.vehicleNo
-    }, function(response) {
-
+    sendRequest({action:'scan', token:sessionToken, boxId:item.boxId,
+      soNo:item.soNo, scanType:item.mode, vehicleNo:item.vehicleNo}, function(response) {
       queueWorkerRunning = false;
-      queuedIds.delete(item.key);
-
-      if (response && response.success) {
-        completedIds.add(item.key);
-        savedCount++;
-        updateQueueDisplay('ERP SAVED ✓ ' + item.boxId +
-          ' — ' + (response.status || 'SUCCESS'));
+      activeItem = null;
+      if (response && response.success === true) {
+        savedItems.push(item);
+        updateQueueDisplay('ERP SAVED ✓ ' + item.boxId + ' — ' + (response.status || 'SUCCESS'));
+      } else if (response && response.timeout) {
+        verifyItems.push(item);
+        updateQueueDisplay('VERIFY REQUIRED: ' + item.boxId + '. Network response nahi mila; automatic retry nahi hoga.');
       } else {
-        failedCount++;
-        failedItems.push(item);
-        updateQueueDisplay('SAVE FAILED ✕ ' + item.boxId +
-          '\n' + ((response && response.message) || 'Unknown error') +
-          '\nERP mein status check kiye bina retry na karein.');
-
-        if (response &&
-            String(response.message || '').toLowerCase().includes('session')) {
-          showLogin('Session expired. Queue paused; login again.');
-          return;
+        failedItems.push(Object.assign({}, item, {error:(response && response.message) || 'ERP rejected request'}));
+        updateQueueDisplay('ERP REJECTED: ' + item.boxId + '\n' + ((response && response.message) || 'Unknown error'));
+        if (response && String(response.message || '').toLowerCase().includes('session')) {
+          showLogin('Session expired. Queue paused; login again.'); return;
         }
       }
-
-      if (scanQueue.length) {
-        setTimeout(processQueue, 0);
-      }
+      persistState();
+      if (scanQueue.length && !verifyItems.length) setTimeout(processQueue, 300);
     });
   }
 
+  function expectedState(item, response) {
+    if (!response || response.success !== true) return false;
+    const status = String(response.status || '').toUpperCase();
+    if (item.mode === 'PACKING') return status === 'PACKED';
+    if (item.mode === 'DISPATCH') return status === 'DISPATCHED';
+    if (item.mode === 'RECEIVE') return !!response.receivedAt;
+    if (item.mode === 'OPEN') return !!response.openedAt;
+    return false;
+  }
+
+  function checkVerifyItem(item, done) {
+    sendRequest({action:'statuslookup', token:sessionToken, boxId:item.boxId, soNo:item.soNo}, function(r) {
+      if (expectedState(item, r)) {
+        verifyItems = verifyItems.filter(x => x.key !== item.key);
+        failedItems = failedItems.filter(x => x.key !== item.key);
+        if (!savedItems.some(x => x.key === item.key)) savedItems.push(item);
+        updateQueueDisplay('ERP STATUS CONFIRMED ✓ ' + item.boxId + (r.customerBoxNo ? ' | Customer Box: ' + r.customerBoxNo : ''));
+      } else {
+        updateQueueDisplay('Still VERIFY: ' + item.boxId + '. ERP status abhi target action confirm nahi karta. Dobara scan na karein.');
+      }
+      persistState();
+      if (done) done();
+    });
+  }
+
+  function checkAllVerify() {
+    if (!verifyItems.length) { updateQueueDisplay('VERIFY list empty hai.'); return; }
+    if (!sessionToken) { updateQueueDisplay('Login required.'); return; }
+    const copy = verifyItems.concat(failedItems);
+    let i = 0;
+    function next() { if (i >= copy.length) { if (!verifyItems.length && !failedItems.length) processQueue(); return; }
+      const item = copy[i++];
+      if (verifyItems.some(x => x.key === item.key) || failedItems.some(x => x.key === item.key)) checkVerifyItem(item, next);
+      else next(); }
+    next();
+  }
+
   async function startScan(mode) {
+    if (activeSoNo && activeMode && activeMode !== mode) {
+      updateQueueDisplay('Current SO/mode session complete aur verify clear hone ke baad hi mode badlein.'); return;
+    }
     if (!sessionToken) {
       showLogin('Please login before scanning.');
       return;
@@ -493,8 +556,8 @@
   }
 
   async function resetScanner() {
-    if (queueWorkerRunning || scanQueue.length) {
-      updateQueueDisplay('Queue pending hai. Save complete hone dein.');
+    if (queueWorkerRunning || scanQueue.length || verifyItems.length || failedItems.length || activeItem) {
+      updateQueueDisplay('Reset blocked: WAITING / VERIFY / FAILED items pehle resolve karein.');
       return;
     }
 
@@ -504,15 +567,14 @@
 
     savedCount = 0;
     failedCount = 0;
-    completedIds.clear();
-    queuedIds.clear();
-    failedItems.length = 0;
-
+    scanQueue = []; verifyItems = []; failedItems = []; savedItems = [];
+    activeItem = null; activeSoNo = ''; activeMode = '';
+    persistState();
     updateQueueDisplay('New batch ready. Scan mode select karein.');
   }
 
   async function logoutOperator() {
-    if (queueWorkerRunning || scanQueue.length) {
+    if (queueWorkerRunning || scanQueue.length || verifyItems.length || failedItems.length || activeItem) {
       updateQueueDisplay('Queue complete hone ke baad logout karein.');
       return;
     }
@@ -522,8 +584,10 @@
     showLogin('Logged out. Enter PIN to login again.');
   }
 
+  restoreState();
   initializeGoogleLogin();
   restoreLogin();
+  updateQueueDisplay('Saved TEST session restored.');
 </script>
 </body>
 </html>
