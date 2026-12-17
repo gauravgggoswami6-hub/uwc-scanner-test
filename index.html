@@ -59,6 +59,13 @@
     }
     .stat strong { display:block; font-size:22px; }
     .stat small { color:#94a3b8; }
+    button.stat { width:100%; margin:0; border:1px solid #334155; min-width:0; }
+    button.stat.active { outline:2px solid #38bdf8; background:#164e63; }
+    .so-panel,.data-panel { background:#0f172a; padding:12px; border-radius:10px; margin:12px 0; }
+    select { width:100%; padding:13px; border-radius:8px; border:1px solid #475569; font-size:16px; margin:8px 0; }
+    .box-row { display:grid; grid-template-columns:1fr auto; gap:8px; padding:9px 4px; border-bottom:1px solid #334155; font-size:13px; }
+    .muted { color:#94a3b8; font-size:12px; }
+    @media(max-width:520px){ .stats{grid-template-columns:repeat(3,1fr);} .stat strong{font-size:19px;} }
   </style>
 </head>
 <body>
@@ -91,15 +98,29 @@
     </div>
 
     <div class="stats">
-      <div class="stat"><strong id="totalCount">0</strong><small>TOTAL SCANNED</small></div>
-      <div class="stat"><strong id="savedCount">0</strong><small>SAVED</small></div>
-      <div class="stat"><strong id="waitingCount">0</strong><small>WAITING</small></div>
-      <div class="stat"><strong id="verifyCount">0</strong><small>VERIFY</small></div>
-      <div class="stat"><strong id="failedCount">0</strong><small>FAILED</small></div>
+      <button type="button" class="stat active" id="tabALL" onclick="showCounterTab('ALL')"><strong id="totalCount">0</strong><small>TOTAL SCANNED</small></button>
+      <button type="button" class="stat" id="tabSAVED" onclick="showCounterTab('SAVED')"><strong id="savedCount">0</strong><small>SAVED</small></button>
+      <button type="button" class="stat" id="tabWAITING" onclick="showCounterTab('WAITING')"><strong id="waitingCount">0</strong><small>WAITING</small></button>
+      <button type="button" class="stat" id="tabVERIFY" onclick="showCounterTab('VERIFY')"><strong id="verifyCount">0</strong><small>VERIFY</small></button>
+      <button type="button" class="stat" id="tabFAILED" onclick="showCounterTab('FAILED')"><strong id="failedCount">0</strong><small>FAILED</small></button>
     </div>
     <div id="sessionInfo" class="subtitle">No active scan session</div>
+    <div class="so-panel" id="dispatchSoPanel">
+      <label class="label" for="dispatchSoSelect">DISPATCH — SELECT SO NUMBER</label>
+      <select id="dispatchSoSelect" onchange="selectDispatchSO(this.value)">
+        <option value="">Loading available SO...</option>
+      </select>
+      <div id="dispatchSoSummary" class="muted">Select SO to load its packed Box data.</div>
+    </div>
+    <div class="data-panel" id="dispatchBoxPanel">
+      <b id="dispatchBoxHeading">SO BOX REGISTER</b>
+      <div id="dispatchBoxList" class="muted">SO select karne par Boxes yahan dikhenge.</div>
+    </div>
+    <div class="data-panel" id="counterListPanel">
+      <b id="counterListHeading">SCANNED BOX LIST</b>
+      <div id="itemList" style="margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere"></div>
+    </div>
     <button class="reset" onclick="checkAllVerify()">CHECK ERP STATUS (VERIFY / FAILED)</button>
-    <div id="itemList" style="margin-top:10px;white-space:pre-wrap;overflow-wrap:anywhere"></div>
 
     <button class="stop" onclick="stopScan()">STOP CAMERA</button>
     <button class="reset" onclick="resetScanner()">RESET AFTER QUEUE COMPLETE</button>
@@ -135,6 +156,11 @@
   let activeMode = '';
   let savedCount = 0;
   let failedCount = 0;
+  let selectedDispatchSO = '';
+  let dispatchSOList = [];
+  let dispatchBoxes = [];
+  let activeCounterTab = 'ALL';
+  let dispatchRefreshTimer = null;
 
   const resultBox = document.getElementById('result');
   const loginPanel = document.getElementById('loginPanel');
@@ -282,6 +308,7 @@
           document.getElementById('googleStatus').textContent =
             'Signed in: ' + (response.email || '');
           showScanner();
+          loadDispatchSOList();
         } else {
           loginButton.disabled = false;
           resultBox.textContent =
@@ -304,7 +331,7 @@
 
   function persistState() {
     const data = {scanQueue, verifyItems, failedItems, savedItems, activeItem,
-      activeSoNo, activeMode, scanMode, savedCount, failedCount};
+      activeSoNo, activeMode, scanMode, savedCount, failedCount, selectedDispatchSO, activeCounterTab};
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); }
     catch(e) { resultBox.textContent = 'WARNING: Browser storage full/unavailable. Keep this page open.'; }
   }
@@ -324,6 +351,8 @@
       scanMode = d.scanMode || activeMode || '';
       savedCount = Number(d.savedCount) || savedItems.length;
       failedCount = failedItems.length;
+      selectedDispatchSO = d.selectedDispatchSO || '';
+      activeCounterTab = d.activeCounterTab || 'ALL';
       // A request interrupted by reload may already have committed in ERP.
       if (activeItem) {
         if (!verifyItems.some(x => x.key === activeItem.key)) verifyItems.push(activeItem);
@@ -338,6 +367,56 @@
       .map(x => x && x.key).filter(Boolean));
   }
 
+  function showCounterTab(tab) {
+    activeCounterTab = tab;
+    ['ALL','SAVED','WAITING','VERIFY','FAILED'].forEach(function(k) {
+      const el = document.getElementById('tab' + k);
+      if (el) el.classList.toggle('active', k === tab);
+    });
+    renderCounterList();
+    persistState();
+  }
+
+  function renderCounterList() {
+    const all = [].concat(savedItems, scanQueue,
+      activeItem ? [activeItem] : [], verifyItems, failedItems);
+    const unique = [];
+    const seen = new Set();
+    all.forEach(function(x) { if (x && x.key && !seen.has(x.key)) { seen.add(x.key); unique.push(x); } });
+    let items = unique;
+    if (activeCounterTab === 'SAVED') items = savedItems;
+    if (activeCounterTab === 'WAITING') items = scanQueue.concat(activeItem ? [activeItem] : []);
+    if (activeCounterTab === 'VERIFY') items = verifyItems;
+    if (activeCounterTab === 'FAILED') items = failedItems;
+    const title = activeCounterTab === 'ALL' ? 'TOTAL SCANNED' : activeCounterTab;
+    document.getElementById('counterListHeading').textContent = title + ' — ' + items.length + ' BOX(ES)';
+    document.getElementById('itemList').textContent = items.length ? items.map(function(x,i) {
+      return (i+1)+'. '+x.boxId+' | SO '+x.soNo+' | '+x.mode+(x.error?' | '+x.error:'');
+    }).join('\n') : 'Is category mein abhi koi Box nahi hai.';
+  }
+
+  function renderDispatchBoxes() {
+    const boxList = document.getElementById('dispatchBoxList');
+    const summary = document.getElementById('dispatchSoSummary');
+    document.getElementById('dispatchBoxHeading').textContent = selectedDispatchSO ? 'SO ' + selectedDispatchSO + ' — PACKED BOX REGISTER' : 'SO BOX REGISTER';
+    if (!selectedDispatchSO) {
+      summary.textContent = 'Dispatch se pehle SO select karein.';
+      boxList.textContent = 'SO select karne par Boxes yahan dikhenge.';
+      return;
+    }
+    const qty = dispatchBoxes.reduce((n,x)=>n+(Number(x.totalQty)||0),0);
+    const wt = dispatchBoxes.reduce((n,x)=>n+(Number(x.totalWeight)||0),0);
+    summary.textContent = 'SO: '+selectedDispatchSO+' | Packed Boxes: '+dispatchBoxes.length+' | Parts Qty: '+qty+' | Weight: '+wt.toFixed(3)+' KG';
+    boxList.innerHTML = '';
+    if (!dispatchBoxes.length) { boxList.textContent = 'Is SO mein abhi koi PACKED Box dispatch ke liye available nahi hai.'; return; }
+    dispatchBoxes.forEach(function(b) {
+      const row = document.createElement('div'); row.className='box-row';
+      const left = document.createElement('span'); left.textContent=b.boxId+' | PO '+b.poNo+' | Qty '+b.totalQty+' | '+Number(b.totalWeight||0).toFixed(3)+' KG';
+      const right = document.createElement('b'); right.textContent=b.status;
+      row.appendChild(left); row.appendChild(right); boxList.appendChild(row);
+    });
+  }
+
   function updateQueueDisplay(message) {
     document.getElementById('totalCount').textContent = allKeys().size;
     document.getElementById('savedCount').textContent = savedItems.length;
@@ -345,12 +424,10 @@
     document.getElementById('verifyCount').textContent = verifyItems.length;
     document.getElementById('failedCount').textContent = failedItems.length;
     document.getElementById('sessionInfo').textContent = activeSoNo
-      ? ('Active SO: ' + activeSoNo + ' | Mode: ' + activeMode) : 'No active scan session';
-    const lines = [];
-    if (verifyItems.length) lines.push('VERIFY: ' + verifyItems.map(x => x.boxId).join(', '));
-    if (failedItems.length) lines.push('FAILED: ' + failedItems.map(x => x.boxId).join(', '));
-    if (scanQueue.length) lines.push('WAITING: ' + scanQueue.map(x => x.boxId).join(', '));
-    document.getElementById('itemList').textContent = lines.join('\n');
+      ? ('Active SO: ' + activeSoNo + ' | Mode: ' + activeMode) : (selectedDispatchSO ? 'Selected Dispatch SO: '+selectedDispatchSO : 'No active scan session');
+    ['ALL','SAVED','WAITING','VERIFY','FAILED'].forEach(function(k){ const el=document.getElementById('tab'+k); if(el) el.classList.toggle('active',k===activeCounterTab); });
+    renderCounterList();
+    renderDispatchBoxes();
     resultBox.textContent = 'FAST SCAN QUEUE\nSaved: ' + savedItems.length +
       ' | Waiting: ' + scanQueue.length + ' | Verify: ' + verifyItems.length +
       ' | Failed: ' + failedItems.length + (message ? '\n\n' + message : '') +
@@ -358,9 +435,64 @@
     persistState();
   }
 
+  function loadDispatchSOList() {
+    if (!sessionToken) return;
+    document.getElementById('dispatchSoSelect').innerHTML = '<option value="">Loading available SO...</option>';
+    sendRequest({action:'scannerinit', token:sessionToken}, function(r) {
+      if (!r || !r.success) {
+        document.getElementById('dispatchSoSelect').innerHTML = '<option value="">SO list load nahi hui</option>';
+        document.getElementById('dispatchSoSummary').textContent = (r&&r.message)||'ERP connection error';
+        return;
+      }
+      dispatchSOList = Array.isArray(r.soList) ? r.soList : [];
+      const select = document.getElementById('dispatchSoSelect');
+      select.innerHTML = '<option value="">Select SO for Dispatch</option>';
+      dispatchSOList.forEach(function(so) {
+        const o=document.createElement('option'); o.value=so; o.textContent='SO '+so; select.appendChild(o);
+      });
+      if (selectedDispatchSO && dispatchSOList.indexOf(selectedDispatchSO)>=0) {
+        select.value=selectedDispatchSO; loadDispatchSOData(selectedDispatchSO);
+      } else if (!dispatchSOList.length) {
+        document.getElementById('dispatchSoSummary').textContent='Koi PACKED SO available nahi hai.';
+      }
+    });
+  }
+
+  function selectDispatchSO(soNo) {
+    soNo=String(soNo||'').trim();
+    if ((activeSoNo && activeSoNo !== soNo) || queueWorkerRunning || scanQueue.length || verifyItems.length || failedItems.length || activeItem) {
+      document.getElementById('dispatchSoSelect').value=selectedDispatchSO;
+      resultBox.textContent='Pehle current SO ke WAITING / VERIFY / FAILED Boxes resolve karein.';
+      return;
+    }
+    selectedDispatchSO=soNo; dispatchBoxes=[]; persistState();
+    if (!soNo) { updateQueueDisplay('Dispatch SO select karein.'); return; }
+    loadDispatchSOData(soNo);
+  }
+
+  function loadDispatchSOData(soNo) {
+    const cacheKey='UWC_TEST_DISPATCH_SO_CACHE_'+soNo;
+    try {
+      const cached=JSON.parse(localStorage.getItem(cacheKey)||'null');
+      if (cached && Array.isArray(cached.boxes)) { dispatchBoxes=cached.boxes; renderDispatchBoxes(); }
+    } catch(e) {}
+    if (!dispatchBoxes.length) document.getElementById('dispatchSoSummary').textContent='SO '+soNo+' data load ho raha hai...';
+    sendRequest({action:'dispatchdata', token:sessionToken, soNo:soNo}, function(r) {
+      if (r && r.success && selectedDispatchSO===soNo) {
+        dispatchBoxes=Array.isArray(r.boxes)?r.boxes:[];
+        try { localStorage.setItem(cacheKey,JSON.stringify({boxes:dispatchBoxes,loadedAt:r.loadedAt})); } catch(e) {}
+        renderDispatchBoxes();
+      } else if (!r || !r.success) {
+        document.getElementById('dispatchSoSummary').textContent='Cached data (agar available) dikh raha hai. Refresh fail: '+((r&&r.message)||'network issue');
+      }
+    });
+  }
+
   function addToQueue(boxId, soNo, mode) {
     const key = mode + '|' + soNo + '|' + boxId;
     if (!soNo) { updateQueueDisplay('QR mein SO No nahi mila. Is box ko queue mein nahi dala.'); return; }
+    if (mode === 'DISPATCH' && selectedDispatchSO && soNo !== selectedDispatchSO) { updateQueueDisplay('Wrong SO QR. Selected SO '+selectedDispatchSO+' hai; QR SO '+soNo+' hai.'); return; }
+    if (mode === 'DISPATCH' && !selectedDispatchSO) { updateQueueDisplay('Pehle Dispatch ke liye SO select karein.'); return; }
     if (activeSoNo && (activeSoNo !== soNo || activeMode !== mode)) {
       updateQueueDisplay('Pehle current SO / mode ke unresolved items complete karein.'); return;
     }
@@ -387,6 +519,10 @@
       activeItem = null;
       if (response && response.success === true) {
         savedItems.push(item);
+        if (item.mode === 'DISPATCH' && selectedDispatchSO === item.soNo) {
+          dispatchBoxes = dispatchBoxes.filter(function(b){ return b.boxId !== item.boxId; });
+          try { localStorage.setItem('UWC_TEST_DISPATCH_SO_CACHE_'+item.soNo, JSON.stringify({boxes:dispatchBoxes,loadedAt:new Date().toISOString()})); } catch(e) {}
+        }
         updateQueueDisplay('ERP SAVED ✓ ' + item.boxId + ' — ' + (response.status || 'SUCCESS'));
       } else if (response && response.timeout) {
         verifyItems.push(item);
@@ -441,6 +577,7 @@
   }
 
   async function startScan(mode) {
+    if (mode === 'DISPATCH' && !selectedDispatchSO) { resultBox.textContent='Pehle Dispatch ke liye SO select karein.'; document.getElementById('dispatchSoSelect').focus(); return; }
     if (activeSoNo && activeMode && activeMode !== mode) {
       updateQueueDisplay('Current SO/mode session complete aur verify clear hone ke baad hi mode badlein.'); return;
     }
@@ -568,7 +705,7 @@
     savedCount = 0;
     failedCount = 0;
     scanQueue = []; verifyItems = []; failedItems = []; savedItems = [];
-    activeItem = null; activeSoNo = ''; activeMode = '';
+    activeItem = null; activeSoNo = ''; activeMode = ''; selectedDispatchSO=''; dispatchBoxes=[]; document.getElementById('dispatchSoSelect').value='';
     persistState();
     updateQueueDisplay('New batch ready. Scan mode select karein.');
   }
@@ -588,6 +725,9 @@
   initializeGoogleLogin();
   restoreLogin();
   updateQueueDisplay('Saved TEST session restored.');
+  if (sessionToken) loadDispatchSOList();
+  window.addEventListener('online', function(){ if(sessionToken){ loadDispatchSOList(); if(selectedDispatchSO) loadDispatchSOData(selectedDispatchSO); processQueue(); }});
+  dispatchRefreshTimer = setInterval(function(){ if(sessionToken && selectedDispatchSO && !queueWorkerRunning && !scanner) loadDispatchSOData(selectedDispatchSO); }, 30000);
 </script>
 </body>
 </html>
